@@ -1,6 +1,11 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { apply, inject, name } from '../index.js'
+import { QUEUE_ACCEPTED_TEXT, QUEUE_REMOVED_TEXT, REMOVE_COMMAND } from '../lib/queue-contract.js'
+import { queueProjection } from '../lib/queue-projection.js'
+import { mergeQueue } from '../lib/queue-view.js'
+
+const projectQueue = (events) => events.reduce(queueProjection.apply, queueProjection.init()).pending
 
 /** Mount the plugin against a recording context and a controllable agent. */
 function harness(compactNow, config = {}, options = {}) {
@@ -37,6 +42,12 @@ function harness(compactNow, config = {}, options = {}) {
     appended: [],
     idleResolvers: [],
     cancelCalls: [],
+    inbox: {
+      nextTurn: [],
+      get hasPending() { return this.nextTurn.length > 0 },
+    },
+    turn: async () => false,
+    wakeDriver() {},
     session: {
       log: [],
       append: (type, data) => {
@@ -67,9 +78,42 @@ function harness(compactNow, config = {}, options = {}) {
 
 const flush = () => new Promise((resolve) => setTimeout(resolve, 30))
 
+function gate() {
+  let open
+  const waiting = new Promise(resolve => { open = resolve })
+  return { waiting, open }
+}
+
+/** Each turn claims one follow-up. The driver stays busy across queued turns. */
+function driveFollowups(agent, enter) {
+  agent.turn = async () => {
+    const message = agent.inbox.nextTurn.shift()
+    if (message === undefined) return false
+    agent.session.append('agent/inbox/spliced', {
+      target: 'next-turn', start: 0, removedCount: 1, inserted: [],
+    })
+    await enter(message)
+    return agent.inbox.hasPending
+  }
+  agent.wakeDriver = () => {
+    if (agent.status === 'running') return
+    agent.goBusy()
+    void (async () => {
+      try { while (await agent.turn()) {} }
+      finally { agent.goIdle() }
+    })()
+  }
+  agent.followup = (message) => {
+    const start = agent.inbox.nextTurn.length
+    agent.inbox.nextTurn.push(message)
+    agent.session.append('agent/inbox/spliced', { target: 'next-turn', start, inserted: [message] })
+    agent.wakeDriver()
+  }
+}
+
 test('exposes the plugin contract', () => {
   assert.equal(name, 'compact-enhanced')
-  assert.deepEqual(inject, ['commands'])
+  assert.deepEqual(inject, ['commands', 'sessionProjections'])
 })
 
 test('starts compaction immediately when the agent is idle', async () => {
@@ -110,6 +154,160 @@ test('queues while the agent is busy and starts after it goes idle', async () =>
   assert.equal(agent.appended.at(-1).data.text, 'Compacted 1 history items (~5 tokens).')
 })
 
+test('runs A, compacts, then releases native B and C in order', { timeout: 2000 }, async () => {
+  const initial = gate()
+  const summary = gate()
+  const summarizing = gate()
+  const lastTurn = gate()
+  const order = []
+  const { agent, execute } = harness(async () => {
+    order.push('compact:start')
+    summarizing.open()
+    await summary.waiting
+    order.push('compact:end')
+    return { shadowedSeqs: [1], shadowedTokenCount: 5 }
+  })
+  driveFollowups(agent, async (message) => {
+    order.push(message.id)
+    if (message.id === 'initial') await initial.waiting
+    if (message.id === 'C') lastTurn.open()
+  })
+
+  const b = { id: 'B' }
+  const c = { id: 'C' }
+  agent.followup({ id: 'initial' })
+  agent.followup({ id: 'A' })
+  assert.equal((await execute('/compact')).result.kind, 'success')
+  agent.followup(b)
+  initial.open()
+  await summarizing.waiting
+  assert.deepEqual(order, ['initial', 'A', 'compact:start'])
+  assert.equal(agent.inbox.nextTurn[0], b)
+  agent.followup(c)
+  assert.equal(agent.inbox.nextTurn[1], c)
+
+  summary.open()
+  await lastTurn.waiting
+  assert.deepEqual(order, ['initial', 'A', 'compact:start', 'compact:end', 'B', 'C'])
+})
+
+test('cancelling queued compaction lets later native messages continue', { timeout: 2000 }, async () => {
+  const initial = gate()
+  const lastTurn = gate()
+  const order = []
+  const { agent, execute, run } = harness(async () => { order.push('compact'); return null })
+  driveFollowups(agent, async (message) => {
+    order.push(message.id)
+    if (message.id === 'initial') await initial.waiting
+    if (message.id === 'B') lastTurn.open()
+  })
+  agent.followup({ id: 'initial' })
+  agent.followup({ id: 'A' })
+  await execute('/compact')
+  agent.followup({ id: 'B' })
+  assert.equal((await run('compact-cancel', 'cancel-ordered')).kind, 'success')
+  initial.open()
+  await lastTurn.waiting
+  assert.deepEqual(order, ['initial', 'A', 'B'])
+})
+
+test('deleting a queued compact row releases B and does not create a second command row', { timeout: 2000 }, async () => {
+  const initial = gate()
+  const later = gate()
+  const order = []
+  const { agent, execute } = harness(async () => { order.push('compact'); return null })
+  driveFollowups(agent, async (message) => {
+    order.push(message.id)
+    if (message.id === 'initial') await initial.waiting
+    if (message.id === 'B') later.open()
+  })
+  agent.followup({ id: 'initial' })
+  agent.followup({ id: 'A' })
+  const { commandId } = await execute('/compact')
+  agent.followup({ id: 'B' })
+  assert.deepEqual(projectQueue(agent.appended), [{ commandId, earlierMessageIds: ['A'] }])
+  assert.equal((await execute(`${REMOVE_COMMAND} old-id`)).result.kind, 'error')
+  assert.deepEqual(projectQueue(agent.appended), [{ commandId, earlierMessageIds: ['A'] }])
+  assert.equal((await execute(`${REMOVE_COMMAND} ${commandId}`)).result.kind, 'success')
+  assert.deepEqual(projectQueue(agent.appended), [])
+  assert.equal(agent.appended.filter(event => event.type === 'command/run').length, 1)
+  initial.open()
+  await later.waiting
+  assert.deepEqual(order, ['initial', 'A', 'B'])
+})
+
+test('a late delete cannot abort a running compaction', { timeout: 2000 }, async () => {
+  const started = gate()
+  const finish = gate()
+  const { agent, execute } = harness(async (_owner, signal) => {
+    started.open(signal)
+    await finish.waiting
+    return null
+  })
+  agent.goBusy()
+  const { commandId } = await execute('/compact')
+  agent.goIdle()
+  const signal = await started.waiting
+  assert.equal((await execute(`${REMOVE_COMMAND} ${commandId}`)).result.kind, 'error')
+  assert.equal(signal.aborted, false)
+  finish.open()
+})
+
+test('the queue projection drops only the compaction that starts and clears at resume', () => {
+  const accept = commandId => ({
+    type: 'command/done', data: { commandId, kind: 'success', text: QUEUE_ACCEPTED_TEXT },
+  })
+  const start = { type: 'compaction/start', data: { sourceCommandId: 'first' } }
+  assert.deepEqual(projectQueue([accept('first'), accept('second'), start]), [
+    { commandId: 'second', earlierMessageIds: [] },
+  ])
+  assert.deepEqual(projectQueue([accept('first'), { type: 'session/end-seed' }]), [])
+})
+
+test('failed compaction leaves B in the native queue without automatically sending it', { timeout: 2000 }, async () => {
+  const initial = gate()
+  const order = []
+  const { agent, execute } = harness(async () => {
+    order.push('compact')
+    throw new Error('fixture: summary failed')
+  })
+  driveFollowups(agent, async (message) => {
+    order.push(message.id)
+    if (message.id === 'initial') await initial.waiting
+  })
+  const originalTurn = agent.turn
+  const originalWake = agent.wakeDriver
+  const b = { id: 'B' }
+  agent.followup({ id: 'initial' })
+  await execute('/compact')
+  agent.followup(b)
+  initial.open()
+  await flush()
+  assert.deepEqual(order, ['initial', 'compact'])
+  assert.equal(agent.inbox.nextTurn[0], b)
+  assert.equal(agent.turn, originalTurn)
+  assert.equal(agent.wakeDriver, originalWake)
+  assert.equal(agent.appended.at(-1).data.text, 'fixture: summary failed')
+})
+
+test('an interrupted earlier turn skips compaction and leaves B queued', async () => {
+  let compacted = false
+  const { agent, execute } = harness(async () => { compacted = true; return null })
+  const originalWake = agent.wakeDriver
+  agent.goBusy()
+  await execute('/compact')
+  const b = { id: 'B' }
+  agent.inbox.nextTurn.push(b)
+  agent.wakeDriver()
+  agent.session.append('turn/end', { reason: { kind: 'aborted' } })
+  agent.goIdle()
+  await flush()
+  assert.equal(compacted, false)
+  assert.equal(agent.inbox.nextTurn[0], b)
+  assert.equal(agent.wakeDriver, originalWake)
+  assert.match(agent.appended.at(-1).data.text, /earlier work stopped/)
+})
+
 test('reports no compactable history', async () => {
   const { agent, run } = harness(async () => null)
   await run('compact', 'cmd-3')
@@ -117,20 +315,89 @@ test('reports no compactable history', async () => {
   assert.equal(agent.appended.at(-1).data.text, 'No compactable history yet.')
 })
 
-test('refuses a second request while one is running or queued', async () => {
-  const running = harness(() => new Promise(() => {}))
-  await running.run('compact', 'cmd-4')
-  await flush()
-  const busy = await running.run('compact', 'cmd-5')
-  assert.equal(busy.kind, 'error')
-  assert.match(busy.text, /already running/)
+test('runs native messages and multiple compactions in submission order', { timeout: 2000 }, async () => {
+  const initial = gate()
+  const firstStarted = gate()
+  const firstMayFinish = gate()
+  const finished = gate()
+  const order = []
+  const { agent, execute } = harness(async (_agent, _signal, commandId) => {
+    order.push(commandId)
+    if (commandId === first.commandId) {
+      firstStarted.open()
+      await firstMayFinish.waiting
+    }
+    return null
+  })
+  driveFollowups(agent, async (message) => {
+    order.push(message.id)
+    if (message.id === 'initial') await initial.waiting
+    if (message.id === 'D') finished.open()
+  })
+  agent.followup({ id: 'initial' })
+  agent.followup({ id: 'A' })
+  const first = await execute('/compact')
+  agent.followup({ id: 'B' })
+  const second = await execute('/compact')
+  agent.followup({ id: 'C' })
+  assert.equal(second.result.kind, 'success')
+  const mix = mergeQueue(agent.inbox.nextTurn, projectQueue(agent.appended), item => ({ id: item.commandId }))
+  assert.deepEqual(mix.map(item => item.id), ['A', first.commandId, 'B', second.commandId, 'C'])
+  initial.open()
+  await firstStarted.waiting
+  const third = await execute('/compact')
+  assert.equal(third.result.kind, 'success')
+  agent.followup({ id: 'D' })
+  firstMayFinish.open()
+  await finished.waiting
+  assert.deepEqual(order, ['initial', 'A', first.commandId, 'B', second.commandId, 'C', third.commandId, 'D'])
+})
 
-  const queued = harness(async () => null)
-  queued.agent.goBusy()
-  await queued.run('compact', 'cmd-6')
-  const second = await queued.run('compact', 'cmd-7')
-  assert.equal(second.kind, 'error')
-  assert.match(second.text, /already queued/)
+test('deleting a later queued compaction preserves earlier boundaries', { timeout: 2000 }, async () => {
+  const initial = gate()
+  const finished = gate()
+  const order = []
+  const { agent, execute } = harness(async (_agent, _signal, id) => { order.push(id); return null })
+  driveFollowups(agent, async message => {
+    order.push(message.id)
+    if (message.id === 'initial') await initial.waiting
+    if (message.id === 'C') finished.open()
+  })
+  agent.followup({ id: 'initial' })
+  agent.followup({ id: 'A' })
+  const first = await execute('/compact')
+  agent.followup({ id: 'B' })
+  const second = await execute('/compact')
+  agent.followup({ id: 'C' })
+  assert.equal((await execute(`${REMOVE_COMMAND} ${second.commandId}`)).result.kind, 'success')
+  initial.open()
+  await finished.waiting
+  assert.deepEqual(order, ['initial', 'A', first.commandId, 'B', 'C'])
+})
+
+test('consecutive queued compactions progress after cancelling the running one', { timeout: 2000 }, async () => {
+  const started = gate()
+  const last = gate()
+  const calls = []
+  const { agent, execute, run } = harness(async (_owner, signal, id) => {
+    calls.push(id)
+    if (calls.length === 1) {
+      started.open()
+      await new Promise((_resolve, reject) => {
+        signal.addEventListener('abort', () => reject(signal.reason), { once: true })
+      })
+    }
+    if (calls.length === 3) last.open()
+    return null
+  })
+  const first = await execute('/compact')
+  await started.waiting
+  const second = await execute('/compact')
+  const third = await execute('/compact')
+  assert.equal((await run('compact-cancel', 'cancel-active')).text, 'Compaction cancelled.')
+  await last.waiting
+  assert.deepEqual(calls, [first.commandId, second.commandId, third.commandId])
+  assert.equal(agent.inbox.hasPending, false)
 })
 
 test('rejects arguments on both commands', async () => {
@@ -153,7 +420,7 @@ test('cancels a queued request before it starts', async () => {
   agent.goIdle()
   await flush()
   assert.deepEqual(calls, [])
-  assert.equal(agent.appended.at(-1).data.text, 'Compaction cancelled.')
+  assert.equal(agent.appended.at(-1).data.text, QUEUE_REMOVED_TEXT)
 })
 
 test('cancels a running request through its abort signal', async () => {
@@ -232,7 +499,7 @@ test('shows queued and compacting states in the catalog', async () => {
   agent.goBusy()
   await run('compact', 'cmd-state-1')
   assert.equal(catalog().find((row) => row.name === 'compact').description, 'Queued · 2.0k token')
-  assert.equal(catalog().find((row) => row.name === 'compact-cancel').description, 'Cancel the queued compaction')
+  assert.equal(catalog().find((row) => row.name === 'compact-cancel').description, 'Cancel the next queued compaction')
   agent.goIdle()
   await flush()
   assert.equal(catalog().find((row) => row.name === 'compact').description, 'Compacting · 2.0k token')

@@ -5,13 +5,19 @@
  * idle, and its command request stays open for the whole summarization run, so
  * the composer cannot submit anything else while it is in flight. This plugin
  * shadows /compact: the request returns immediately, waits while the agent is
- * busy, and runs the compaction in the background once the agent is idle. The
- * run is correlated with the requesting command id, so the Chat transcript
- * upgrades that command node into the usual compaction card.
+ * busy, and runs between the follow-ups submitted before and after it. The run
+ * is correlated with the requesting command id, so the Chat transcript upgrades
+ * that command node into the usual compaction card.
  *
  * @module dsh-compact-enhanced
  */
 import { randomUUID } from 'node:crypto'
+import { holdAfterQueuedFollowups } from './lib/followup-boundary.js'
+import { replaceRuntimeMethod } from './lib/runtime-method.js'
+import {
+  QUEUE_ACCEPTED_TEXT, QUEUE_ITEM_GONE, QUEUE_REMOVED_TEXT, QUEUE_STARTED_TEXT, REMOVE_COMMAND,
+} from './lib/queue-contract.js'
+import { queueProjection } from './lib/queue-projection.js'
 
 export const name = 'compact-enhanced'
 
@@ -20,7 +26,7 @@ export const name = 'compact-enhanced'
  * mount it inside an isolated per-agent group, so this plugin resolves it from
  * the invoking agent's context at run time instead of waiting for a root service.
  */
-export const inject = ['commands']
+export const inject = ['commands', 'sessionProjections']
 
 /** Command name that shadows the built-in manual compaction command. */
 const COMPACT = 'compact'
@@ -36,6 +42,8 @@ const CANCEL_USAGE = 'Usage: /compact-cancel (no arguments)'
 
 /** Result wording shared by both cancellation paths. */
 const CANCELLED_TEXT = 'Compaction cancelled.'
+const EARLIER_WORK_STOPPED = 'Compaction skipped because earlier work stopped before the queue reached it.'
+const HOLD_ALL_FOLLOWUPS = new Set()
 
 /** How long the queue waits before retrying a start that raced a new turn. */
 const DEFAULT_RETRY_DELAY_MS = 250
@@ -122,15 +130,20 @@ function failureText(error) {
  */
 export function apply(ctx, config = {}) {
   const settings = resolveSettings(config)
-  /** agent -> its single pending request and its running attempt. */
+  const projectionReady = ctx.get('sessionProjections')?.register(queueProjection)
+  /** agent -> its queued requests, active attempt and shared turn boundary. */
   const states = new WeakMap()
   /** States materialized so far, so shutdown can drain their timers. */
   const live = new Set()
+  let disposed = false
 
   function stateOf(agent) {
     let state = states.get(agent)
     if (state === undefined) {
-      state = { pending: undefined, running: undefined, timer: undefined }
+      state = {
+        pending: [], running: undefined, boundary: undefined,
+        timer: undefined, draining: false,
+      }
       states.set(agent, state)
       live.add(state)
     }
@@ -159,7 +172,7 @@ export function apply(ctx, config = {}) {
     const state = states.get(agent)
     const label = state?.running !== undefined
       ? 'Compacting'
-      : state?.pending !== undefined
+      : state?.pending.length > 0
         ? 'Queued'
         : compactionActive(agent)
           ? 'Compacting'
@@ -171,8 +184,9 @@ export function apply(ctx, config = {}) {
   /** One-line state for the /compact-cancel row. */
   function cancelStatus(agent) {
     const state = states.get(agent)
-    if (state?.pending !== undefined) return 'Cancel the queued compaction'
-    if (state?.running !== undefined || compactionActive(agent)) return 'Cancel the running compaction'
+    if (state?.running !== undefined) return 'Cancel the running compaction'
+    if (state?.pending.length > 0) return 'Cancel the next queued compaction'
+    if (compactionActive(agent)) return 'Cancel the running compaction'
     return 'No queued or running compaction to cancel'
   }
 
@@ -220,115 +234,143 @@ export function apply(ctx, config = {}) {
       return { kind: 'error', text: 'Compaction is unavailable: this session has no compaction service.' }
     }
     const state = stateOf(agent)
-    if (state.running !== undefined) {
-      return { kind: 'error', text: 'A compaction is already running. Stop it with /compact-cancel before starting another one.' }
+    try {
+      state.boundary ??= holdAfterQueuedFollowups(agent, () =>
+        state.running === undefined ? state.pending[0]?.earlier : HOLD_ALL_FOLLOWUPS,
+      )
+    } catch (error) {
+      return { kind: 'error', text: failureText(error) }
     }
-    if (state.pending !== undefined) {
-      return { kind: 'error', text: 'A compaction is already queued; stop it with /compact-cancel or wait for the current turn to end.' }
-    }
-    const entry = { commandId: invocation.commandId, cancelled: false }
-    state.pending = entry
+    const earlier = new Set(agent.inbox.nextTurn.map(message => message.id))
+    const canStartNow = agent.status === 'idle' && state.running === undefined
+      && state.pending.length === 0 && earlier.size === 0
+    state.pending.push({
+      agent,
+      commandId: invocation.commandId,
+      earlier,
+      startOffset: agent.session.log.length,
+    })
+    schedule(agent, state)
+    refreshStatus()
+    return { kind: 'success', text: canStartNow ? QUEUE_STARTED_TEXT : QUEUE_ACCEPTED_TEXT }
+  }
+
+  function schedule(agent, state) {
+    if (disposed || state.pending.length === 0 || state.running !== undefined
+      || state.draining || state.timer !== undefined) return
     state.timer = setTimeout(() => {
       state.timer = undefined
-      void drain(agent, state)
+      state.draining = true
+      void drain(agent, state).finally(() => {
+        state.draining = false
+        schedule(agent, state)
+      })
     }, 0)
-    refreshStatus()
-    return {
-      kind: 'success',
-      text: agent.status === 'idle'
-        ? 'Compaction started in the background.'
-        : 'Compaction queued; it starts when the current turn ends.',
+  }
+
+  function releaseBoundary(state, resume) {
+    const boundary = state.boundary
+    state.boundary = undefined
+    boundary?.release(resume)
+  }
+
+  /** Let follow-ups up to the next queued request run under the same driver hold. */
+  function advance(agent, state) {
+    if (disposed || state.running !== undefined) return
+    if (state.pending.length === 0) {
+      releaseBoundary(state, true)
+    } else {
+      state.boundary?.resume()
+      schedule(agent, state)
+    }
+  }
+
+  function stopQueue(state, text) {
+    releaseBoundary(state, false)
+    for (const item of state.pending.splice(0)) {
+      settle(item.agent, item.commandId, { kind: 'error', text })
     }
   }
 
   /** Start one attempt synchronously so a busy refusal stays distinguishable from a rejection. */
-  function begin(agent, state, commandId) {
-    const entry = { commandId, controller: new AbortController() }
-    let markSettled
-    entry.settled = new Promise((resolve) => { markSettled = resolve })
+  function begin(agent, state, { commandId }) {
+    const controller = new AbortController()
     const delegated = effectiveCompact(agent)
-    if (delegated !== undefined) {
-      state.running = entry
-      refreshStatus()
-      Promise.resolve()
-        .then(() => delegated.handler({ commandId, agent, rawInput: '', attachments: Object.freeze({}), signal: entry.controller.signal }))
-        .then((result) => {
-          settle(agent, commandId, result ?? { kind: 'error', text: 'Compaction finished without a result.' })
-        }, (error) => {
-          settle(agent, commandId, {
-            kind: 'error',
-            text: entry.controller.signal.aborted ? CANCELLED_TEXT : failureText(error),
-          })
-        })
-        .finally(() => {
-          if (state.running === entry) state.running = undefined
-          markSettled()
-        })
-      return entry
+    let operation
+    if (delegated === undefined) {
+      const compaction = compactionOf(agent)
+      if (compaction === undefined) throw new Error('Compaction is unavailable: this session has no compaction service.')
+      operation = Promise.resolve(compaction.compactNow(agent, controller.signal, commandId)).then((result) => {
+        if (result == null) return { kind: 'success', text: 'No compactable history yet.' }
+        return {
+          kind: 'success',
+          text: `Compacted ${result.shadowedSeqs.length} history items (~${result.shadowedTokenCount} tokens).`,
+          sourceEventSeq: result.summarySeq,
+        }
+      })
+    } else {
+      operation = delegated.handler({
+        commandId, agent, rawInput: '', attachments: Object.freeze({}), signal: controller.signal,
+      })
     }
-    const compaction = compactionOf(agent)
-    if (compaction === undefined) throw new Error('Compaction is unavailable: this session has no compaction service.')
-    const operation = compaction.compactNow(agent, entry.controller.signal, commandId)
-    state.running = entry
-    refreshStatus()
-    Promise.resolve(operation).then((result) => {
-      settle(agent, commandId, {
-        kind: 'success',
-        text: result === null || result === undefined
-          ? 'No compactable history yet.'
-          : `Compacted ${result.shadowedSeqs.length} history items (~${result.shadowedTokenCount} tokens).`,
-        ...(result === null || result === undefined || result.summarySeq === undefined ? {} : { sourceEventSeq: result.summarySeq }),
-      })
-    }, (error) => {
-      settle(agent, commandId, {
-        kind: 'error',
-        text: entry.controller.signal.aborted ? CANCELLED_TEXT : failureText(error),
-      })
-    }).finally(() => {
-      if (state.running === entry) state.running = undefined
-      markSettled()
+    const settled = Promise.resolve(operation).then(
+      result => result ?? { kind: 'error', text: 'Compaction finished without a result.' },
+      error => ({ kind: 'error', text: controller.signal.aborted ? CANCELLED_TEXT : failureText(error) }),
+    ).then((result) => {
+      settle(agent, commandId, result)
+      state.running = undefined
+      if (result.kind === 'success' || controller.signal.aborted) advance(agent, state)
+      else stopQueue(state, EARLIER_WORK_STOPPED)
+      refreshStatus()
     })
-    return entry
+    state.running = { controller, settled }
   }
 
-  /** Wait for idleness, then start the queued attempt, retrying a start that raced a new turn. */
+  /** Wait for each head's turn boundary, retrying a start that raced other maintenance. */
   async function drain(agent, state) {
-    const entry = state.pending
-    if (entry === undefined) return
-    let attempts = 0
-    while (state.pending === entry && entry.cancelled === false) {
-      if (agent.status !== 'idle') await agent.whenIdle()
-      if (state.pending !== entry || entry.cancelled) return
+    while (state.pending.length > 0) {
+      const entry = state.pending[0]
+      let attempts = 0
       try {
-        begin(agent, state, entry.commandId)
-        state.pending = undefined
-        return
-      } catch (error) {
-        attempts += 1
-        if (isBusy(error) === false || attempts >= settings.maxQueueAttempts) {
-          state.pending = undefined
-          settle(agent, entry.commandId, { kind: 'error', text: failureText(error) })
-          return
+        while (state.pending[0] === entry) {
+          await agent.whenIdle()
+          if (state.pending[0] !== entry) break
+          const interrupted = agent.session.log.slice(entry.startOffset).some(event =>
+            event.type === 'turn/end' && ['aborted', 'blocked', 'error'].includes(event.data.reason.kind),
+          )
+          if (interrupted || agent.inbox.nextTurn.some(message => entry.earlier.has(message.id))) {
+            throw new Error(EARLIER_WORK_STOPPED)
+          }
+          try {
+            begin(agent, state, entry)
+            state.pending.shift()
+            refreshStatus()
+            return
+          } catch (error) {
+            attempts += 1
+            if (!isBusy(error) || attempts >= settings.maxQueueAttempts) throw error
+          }
+          await delay(settings.retryDelayMs)
         }
-        await delay(settings.retryDelayMs)
+      } catch (error) {
+        if (state.pending[0] !== entry) continue
+        state.pending.shift()
+        settle(agent, entry.commandId, { kind: 'error', text: failureText(error) })
+        stopQueue(state, EARLIER_WORK_STOPPED)
       }
     }
   }
 
-  /** Stop the queued request or abort the running attempt for one agent. */
+  /** Remove only the exact pending request. A delayed click cannot stop a running attempt. */
+  function removePending(state, index) {
+    const [entry] = state.pending.splice(index, 1)
+    settle(entry.agent, entry.commandId, { kind: 'error', text: QUEUE_REMOVED_TEXT })
+    if (index === 0) advance(entry.agent, state)
+  }
+
+  /** Abort the active request, or remove the next queued request. */
   async function cancel(agent) {
     const state = stateOf(agent)
-    if (state.pending !== undefined) {
-      const entry = state.pending
-      state.pending = undefined
-      entry.cancelled = true
-      if (state.timer !== undefined) {
-        clearTimeout(state.timer)
-        state.timer = undefined
-      }
-      settle(agent, entry.commandId, { kind: 'error', text: CANCELLED_TEXT })
-      return { kind: 'success', text: 'Cancelled the queued compaction.' }
-    }
     if (state.running !== undefined) {
       const entry = state.running
       entry.controller.abort(new Error('compaction cancelled by the user'))
@@ -340,6 +382,10 @@ export function apply(ctx, config = {}) {
       return finished
         ? { kind: 'success', text: CANCELLED_TEXT }
         : { kind: 'success', text: 'Cancellation requested; the summarizer has not stopped yet.' }
+    }
+    if (state.pending.length > 0) {
+      removePending(state, 0)
+      return { kind: 'success', text: 'Cancelled the queued compaction.' }
     }
     if (agent.status === 'idle' && compactionActive(agent)) {
       // A compaction started by another command module runs in this agent's
@@ -357,7 +403,7 @@ export function apply(ctx, config = {}) {
     try {
       disposers.push(ctx.commands.register({
         name: COMPACT,
-        description: 'Compact older conversation history, queued while the agent is busy (stop it with /compact-cancel)',
+        description: 'Compact older conversation history before later queued messages (stop it with /compact-cancel)',
         handler: compactHandler,
       }))
     } catch (error) {
@@ -381,6 +427,16 @@ export function apply(ctx, config = {}) {
     const originalExecute = service.execute
     let sequence = 0
     const execute = originalExecute === undefined ? undefined : async (agent, line, attachments, signal) => {
+      if (line.startsWith(REMOVE_COMMAND + ' ')) {
+        const commandId = line.slice(REMOVE_COMMAND.length + 1)
+        const state = states.get(agent)
+        const index = state?.pending.findIndex(item => item.commandId === commandId) ?? -1
+        if (signal?.aborted || index < 0) {
+          return { commandId, result: { kind: 'error', text: QUEUE_ITEM_GONE } }
+        }
+        removePending(state, index)
+        return { commandId, result: { kind: 'success' } }
+      }
       const parsed = parseCompact(line)
       if (parsed === undefined) return originalExecute.call(service, agent, line, attachments, signal)
       const commandId = `cmd-compact-enhanced-${randomUUID().slice(0, 8)}-${++sequence}`
@@ -398,7 +454,6 @@ export function apply(ctx, config = {}) {
       settle(agent, commandId, result)
       return { commandId, result }
     }
-    if (execute !== undefined) service.execute = execute
     // The catalog feeds the slash-menu hint. Replacing the compact descriptor
     // with a status line (and dropping its builtin id so the client cannot
     // re-localize it) is what surfaces queue and compaction state at a glance.
@@ -413,24 +468,25 @@ export function apply(ctx, config = {}) {
       if (cancelIndex !== -1) next[cancelIndex] = Object.freeze({ name: CANCEL, description: cancelStatus(agent) })
       return next
     }
-    if (list !== undefined) service.list = list
+    try {
+      if (execute !== undefined) disposers.push(replaceRuntimeMethod(service, 'execute', execute))
+      if (list !== undefined) disposers.push(replaceRuntimeMethod(service, 'list', list))
+    } catch (error) {
+      for (const dispose of disposers.reverse()) dispose()
+      throw error
+    }
     return () => {
-      if (execute !== undefined && service.execute === execute) service.execute = originalExecute
-      if (list !== undefined && service.list === list) service.list = originalList
-      for (const dispose of disposers) dispose()
+      disposed = true
+      for (const dispose of disposers.reverse()) dispose()
       for (const state of live) {
         if (state.timer !== undefined) {
           clearTimeout(state.timer)
           state.timer = undefined
         }
-        if (state.pending !== undefined) {
-          state.pending.cancelled = true
-          state.pending = undefined
-        }
-        if (state.running !== undefined) {
-          state.running.controller.abort(new Error('compact-enhanced plugin disposed'))
-        }
+        stopQueue(state, QUEUE_REMOVED_TEXT)
+        state.running?.controller.abort(new Error('compact-enhanced plugin disposed'))
       }
     }
   }, 'compact-enhanced lifecycle')
+  return projectionReady?.then(() => {})
 }

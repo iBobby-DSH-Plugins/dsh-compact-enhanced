@@ -2,10 +2,14 @@
 
 An enhanced compaction plugin for DeepSeek Harness: queueable, cancellable, and with user-friendly status hints.
 
+Verified in the Web UI served by DSH 0.2.2-rc.1 and the Desktop-bundled
+0.2.2-rc.5 runtime. Both checks cover multiple compactions, ordinary messages,
+and removal from the mixed queue. Desktop window interaction has not been tested.
+
 ## Quick start
 
 ```bash
-dsh plugin --profile web add github:imrcpan/dsh-compact-enhanced
+dsh plugin --profile web add github:iBobbyTS/dsh-compact-enhanced
 ```
 
 ```text
@@ -27,20 +31,28 @@ upstream:
   is in flight. A summarizer that hangs without streaming leaves nothing to
   press and nothing to type.
 
-This plugin shadows `/compact` with a request that returns immediately, queues
-while the agent is busy, and runs the compaction in the background. The
-compaction is correlated with the requesting command id, so the Chat transcript
-upgrades that command row into the usual compaction card.
+This plugin runs manual compaction in the same order as queued follow-ups.
+You can submit **message A → `/compact` → message B → `/compact` → message C**.
+Each compaction runs after the earlier messages, then DSH sends the next
+message using the saved context.
 
 ## Commands
 
 | command | behavior |
 | --- | --- |
-| `/compact` | start now when the agent is idle, otherwise queue until the current turn ends |
-| `/compact-cancel` | drop a queued request, abort the running summarizer request, or cancel a compaction started by another command module |
+| `/compact` | compact after earlier queued messages and before later queued messages |
+| `/compact-cancel` | abort the running compaction, or remove the next queued request when none is running |
 
-Both commands reject arguments. `/compact` refuses a second request while one
-is queued or running and names the cancel command in the error.
+Both commands reject arguments. Pending compactions appear in the same list
+as queued messages, at their submitted positions. Each compaction row has a
+trash button that removes that request. Cancelling a running compaction lets
+the queue continue when the summarizer stops.
+
+If compaction fails or an earlier turn is interrupted, later compactions
+are skipped and the messages stay in the native queue until DSH next starts
+processing it. If there is no compactable history, the queue continues
+automatically. Messages explicitly sent as steering can still join an active
+turn.
 
 The cancel row settles once the abort reaches the summarizer: it reads
 `Compaction cancelled.` when the run ended, and `Cancellation requested; the
@@ -49,16 +61,9 @@ summarizer has not stopped yet.` when the run ignored the abort within
 
 ## What the transcript shows
 
-The request's own lifecycle row appears immediately:
-
-- `Compaction started in the background.`
-- `Compaction queued; it starts when the current turn ends.`
-
-Because the requesting command id is passed to the compaction engine as
-`sourceCommandId`, the usual compaction events attach to that row: the
-transcript turns it into the standard compaction card once the summary lands.
-When the attempt settles, the plugin appends one more `command/done` for the
-same id to record the outcome:
+The transcript shows the standard compaction card after the summary lands.
+The native queue shows pending requests. The command lifecycle still
+records the outcome against the original command id:
 
 - `Compacted 42 history items (~12,345 tokens).`
 - `No compactable history yet.`
@@ -79,7 +84,7 @@ estimate when there is one:
 | state | row text |
 | --- | --- |
 | idle | `Ready · 12.3k token` |
-| waiting for the running turn | `Queued · 12.3k token` |
+| waiting for earlier messages | `Queued · 12.3k token` |
 | summarizer running | `Compacting · 12.3k token` |
 | no measurable tokens | `Ready`, `Queued` or `Compacting` alone |
 
@@ -88,7 +93,7 @@ The token label uses one decimal place and a fixed `k` unit, Claude Code style:
 estimate is zero or no token meter is reachable, so the row never shows
 `0.0k token`.
 
-The `/compact-cancel` row mirrors the same state: `Cancel the queued
+The `/compact-cancel` row mirrors the same state: `Cancel the next queued
 compaction`, `Cancel the running compaction`, or `No queued or running
 compaction to cancel`.
 
@@ -125,9 +130,12 @@ the built-in localized label and icon; the live status is the point.
 - A start that races a newly opened turn is retried after
   `retryDelayMs`, up to `maxQueueAttempts` times, before the failure is written
   to the row. Queue state is per agent and in memory.
-- Nothing runs while the agent is busy: the queue waits for the agent to go idle
-  and then starts in maintenance, exactly where the built-in command would have
-  run.
+- Each request records which native follow-ups precede it. One per-agent turn
+  boundary follows the current request as the queue advances. The original
+  compaction handler runs in maintenance and settles before later turns wake.
+- The Web and Desktop client entry reuses DSH's queue component. The displayed
+  compaction rows are derived from the session log and are consumed by the
+  plugin's scheduler.
 
 ## Configuration
 
@@ -141,7 +149,8 @@ Configuration is optional; the bundle layer supplies no config at all.
 
 ## Requirements
 
-- DeepSeek Harness `0.2.1-rc.5` (other releases may differ).
+- The bundle accepts DSH `0.2.1-rc.2` and later. The queue boundary depends on
+  internal AgentLoop methods. See the verified Host versions above.
 - Node.js `>=20.3`, which provides `AbortSignal.any`.
 
 ## Install
@@ -150,7 +159,7 @@ The package is a DSH bundle: `package.json` declares `dsh.bundle.patch`, so the
 standard install also mounts the commands.
 
 ```bash
-dsh plugin --profile web add github:imrcpan/dsh-compact-enhanced
+dsh plugin --profile web add github:iBobbyTS/dsh-compact-enhanced
 ```
 
 Restart the profile afterwards; the composition is read at boot. The shipped
@@ -172,10 +181,11 @@ has to be copied into the profile's `cordis.patch.yml` by hand.
 
 ## Limitations
 
-- There is no client-side button. Cancellation is the `/compact-cancel` command;
-  it works because `/compact` returns before the summarizer starts.
-- The queue lives in memory. A host restart ends the turn and drops the queued
-  request; run `/compact` again afterwards.
+- The queue's trash button is available in the browser and Desktop conversation
+  surfaces. Use `/compact-cancel` on text-only surfaces or during an active
+  compaction.
+- The pending compaction is process-local. After a Host restart, DSH retains
+  its durable message queue and the compaction request must be submitted again.
 - Automatic pressure compaction is untouched; only the manual command is
   wrapped. A queued request still compacts if an automatic run already did the
   work, because the queue cannot know what the next idle check will find.
@@ -195,6 +205,11 @@ has to be copied into the profile's `cordis.patch.yml` by hand.
   preset-mounted command does, because it passes the signal straight to the
   compaction engine.
 
+## Development
+
+Run `npm ci`, `npm run typecheck`, `npm run build:runtime` and `npm test`.
+The package ships the generated runtime, so installation needs no build.
+
 ## License
 
-MIT.
+MIT. Forked from [imrcpan/dsh-compact-enhanced](https://github.com/imrcpan/dsh-compact-enhanced).

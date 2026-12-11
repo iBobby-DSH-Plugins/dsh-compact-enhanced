@@ -5,10 +5,14 @@
   "type": "module",
   "main": "index.js",
   "exports": {
-    ".": "./index.js"
+    ".": "./index.js",
+    "./client": "./lib/client.js",
+    "./package.json": "./package.json"
   },
   "files": [
     "index.js",
+    "lib",
+    "src",
     "cordis.patch.yml",
     "example",
     "README.md",
@@ -25,9 +29,9 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/imrcpan/dsh-compact-enhanced.git"
+    "url": "git+https://github.com/iBobbyTS/dsh-compact-enhanced.git"
   },
-  "homepage": "https://github.com/imrcpan/dsh-compact-enhanced#readme",
+  "homepage": "https://github.com/iBobbyTS/dsh-compact-enhanced#readme",
   "engines": {
     "node": ">=20.3.0",
     "dsh": ">=0.2.1-rc.2"
@@ -35,9 +39,35 @@
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-conversation",
+        "@deepseek-ai/dsh-client-ui-chat",
+        "@deepseek-ai/dsh-api-remotes"
+      ]
     }
   },
+  "dependencies": {
+    "zod": "4.6.6"
+  },
+  "peerDependencies": {
+    "react": "^18.2.0"
+  },
+  "peerDependenciesMeta": {
+    "react": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@types/react": "18.3.31",
+    "tsdown": "0.22.14",
+    "typescript": "5.9.3"
+  },
   "scripts": {
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.client.json",
+    "build:runtime": "tsc -p tsconfig.json && node scripts/build-client.mjs",
     "test": "node --test"
   }
 }
