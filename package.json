@@ -29,9 +29,9 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/iBobbyTS/dsh-compact-enhanced.git"
+    "url": "git+https://github.com/iBobby-DSH-Plugins/dsh-compact-enhanced.git"
   },
-  "homepage": "https://github.com/iBobbyTS/dsh-compact-enhanced#readme",
+  "homepage": "https://github.com/iBobby-DSH-Plugins/dsh-compact-enhanced#readme",
   "engines": {
     "node": ">=20.3.0",
     "dsh": ">=0.2.1-rc.2"

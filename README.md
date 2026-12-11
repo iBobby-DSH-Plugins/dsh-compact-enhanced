@@ -9,7 +9,7 @@ and removal from the mixed queue. Desktop window interaction has not been tested
 ## Quick start
 
 ```bash
-dsh plugin --profile web add github:iBobbyTS/dsh-compact-enhanced
+dsh plugin --profile web add github:iBobby-DSH-Plugins/dsh-compact-enhanced
 ```
 
 ```text
@@ -159,7 +159,7 @@ The package is a DSH bundle: `package.json` declares `dsh.bundle.patch`, so the
 standard install also mounts the commands.
 
 ```bash
-dsh plugin --profile web add github:iBobbyTS/dsh-compact-enhanced
+dsh plugin --profile web add github:iBobby-DSH-Plugins/dsh-compact-enhanced
 ```
 
 Restart the profile afterwards; the composition is read at boot. The shipped
