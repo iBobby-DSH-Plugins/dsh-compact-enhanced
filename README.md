@@ -2,9 +2,9 @@
 
 An enhanced compaction plugin for DeepSeek Harness: queueable, cancellable, and with user-friendly status hints.
 
-Verified in the Web UI served by DSH 0.2.2-rc.1 and the Desktop-bundled
-0.2.2-rc.5 runtime. Both checks cover multiple compactions, ordinary messages,
-and removal from the mixed queue. Desktop window interaction has not been tested.
+## Compatibility
+
+Verified with DSH 0.3.0-rc.1 through source review and automated checks. Desktop testing is pending.
 
 ## Quick start
 
@@ -149,9 +149,9 @@ Configuration is optional; the bundle layer supplies no config at all.
 
 ## Requirements
 
-- The bundle accepts DSH `0.2.1-rc.2` and later. The queue boundary depends on
-  internal AgentLoop methods. See the verified Host versions above.
-- Node.js `>=20.3`, which provides `AbortSignal.any`.
+- The bundle requires DSH `0.3.0-rc.1`. The queue boundary depends on
+  internal AgentLoop methods.
+- Node.js `^24.22.3 || >=26.13.1` for DSH.
 
 ## Install
 
