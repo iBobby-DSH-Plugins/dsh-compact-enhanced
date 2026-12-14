@@ -4,7 +4,7 @@ An enhanced compaction plugin for DeepSeek Harness: queueable, cancellable, and 
 
 ## Compatibility
 
-Verified with DSH 0.3.0-rc.1 through source review and automated checks. Desktop testing is pending.
+Verified with DSH 0.3.0-rc.2 through source review and automated checks. Desktop testing is pending.
 
 ## Quick start
 
@@ -149,7 +149,7 @@ Configuration is optional; the bundle layer supplies no config at all.
 
 ## Requirements
 
-- The bundle requires DSH `0.3.0-rc.1`. The queue boundary depends on
+- The bundle requires DSH `0.3.0-rc.1` or `0.3.0-rc.2`. The queue boundary depends on
   internal AgentLoop methods.
 - Node.js `^24.22.3 || >=26.13.1` for DSH.
 
